@@ -74,17 +74,14 @@ import Data.Map.Strict qualified as Map
 import Data.Ord
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Text.IO qualified as T
-import Data.Text.Utf16.Lines as Utf16 (Position (..))
-import Data.Text.Utf16.Rope.Mixed (Rope)
-import Data.Text.Utf16.Rope.Mixed qualified as Rope
+import Data.Text.NanoRope (Rope, Unit (..))
+import Data.Text.NanoRope qualified as Rope
 import Language.LSP.Protocol.Lens qualified as J
 import Language.LSP.Protocol.Message qualified as J
 import Language.LSP.Protocol.Types qualified as J
 import Prettyprinter hiding (line)
 import System.Directory
 import System.FilePath
-import System.IO
 
 -- ---------------------------------------------------------------------
 {-# ANN module ("hlint: ignore Eta reduce" :: String) #-}
@@ -128,7 +125,7 @@ data VFS = VFS
   deriving (Show)
 
 data VfsLog
-  = SplitInsideCodePoint Utf16.Position Rope
+  = SplitInsideCodePoint Rope.Position Rope
   | ApplyChangeToClosedFile J.NormalizedUri
   | URINotFound J.NormalizedUri
   | Opening J.NormalizedUri
@@ -352,14 +349,10 @@ persistFileVFS logger dir vfs uri =
           action = do
             exists <- liftIO $ doesFileExist tfn
             unless exists $ do
-              let contents = Rope.toText (_file_text vf)
-                  writeRaw h = do
-                    -- We honour original file line endings
-                    hSetNewlineMode h noNewlineTranslation
-                    hSetEncoding h utf8
-                    T.hPutStr h contents
               logger <& PersistingFile uri tfn `WithSeverity` Debug
-              liftIO $ withFile tfn WriteMode writeRaw
+              -- The bytes of the rope as they are, without making a 'Text' of the
+              -- document: UTF-8, and we honour original file line endings
+              liftIO $ Rope.writeFileUtf8 tfn (_file_text vf)
        in Just (tfn, action)
 
 -- ---------------------------------------------------------------------
@@ -390,7 +383,7 @@ applyChange :: (Monad m) => LogAction m (WithSeverity VfsLog) -> Rope -> J.TextD
 applyChange logger str (J.TextDocumentContentChangeEvent (J.InL e))
   | J.Range (J.Position sl sc) (J.Position fl fc) <- e ^. J.range
   , txt <- e ^. J.text =
-      changeChars logger str (Utf16.Position (fromIntegral sl) (fromIntegral sc)) (Utf16.Position (fromIntegral fl) (fromIntegral fc)) txt
+      changeChars logger str (Rope.Position (fromIntegral sl) (fromIntegral sc)) (Rope.Position (fromIntegral fl) (fromIntegral fc)) txt
 applyChange _ _ (J.TextDocumentContentChangeEvent (J.InR e)) =
   pure $ Rope.fromText $ e ^. J.text
 
@@ -400,13 +393,30 @@ applyChange _ _ (J.TextDocumentContentChangeEvent (J.InR e)) =
  the given range with the new text. If the given positions lie within
  a code point then this does nothing (returns the original 'Rope') and logs.
 -}
-changeChars :: (Monad m) => LogAction m (WithSeverity VfsLog) -> Rope -> Utf16.Position -> Utf16.Position -> Text -> m Rope
+changeChars :: (Monad m) => LogAction m (WithSeverity VfsLog) -> Rope -> Rope.Position -> Rope.Position -> Text -> m Rope
 changeChars logger str start finish new = do
-  case Rope.utf16SplitAtPosition finish str of
+  case utf16PositionToBytes finish str of
     Nothing -> logger <& SplitInsideCodePoint finish str `WithSeverity` Warning >> pure str
-    Just (before, after) -> case Rope.utf16SplitAtPosition start before of
-      Nothing -> logger <& SplitInsideCodePoint start before `WithSeverity` Warning >> pure str
-      Just (before', _) -> pure $ mconcat [before', Rope.fromText new, after]
+    Just j -> case utf16PositionToBytes start str of
+      Nothing -> logger <& SplitInsideCodePoint start str `WithSeverity` Warning >> pure str
+      -- A start beyond the finish is the finish, as when splitting what is before the finish.
+      Just i -> pure $ Rope.replace Bytes (min i j) j new str
+
+{- | The byte offset of a position in UTF-16 code units, or 'Nothing' if it lies
+ within a code point. A column beyond the end of its line is the end of that
+ line and a line beyond the last one is the end of the 'Rope', as the
+ specification asks for. Logarithmic time.
+-}
+utf16PositionToBytes :: Rope.Position -> Rope -> Maybe Int
+utf16PositionToBytes pos@(Rope.Position l c) str
+  | reached loc == c = Just (Rope.bytes loc)
+  -- Short of the column: either it was clamped to the end of the line, or it was
+  -- rounded down to the start of a surrogate pair, the end of which is then one further.
+  | reached (Rope.metricsAtPosition Utf16 (Rope.Position l (c + 1)) str) == c + 1 = Nothing
+  | otherwise = Just (Rope.bytes loc)
+ where
+  loc = Rope.metricsAtPosition Utf16 pos str
+  reached m = Rope.utf16Units m - Rope.utf16Units (Rope.metricsAt Lines l str)
 
 -- ---------------------------------------------------------------------
 
@@ -436,55 +446,47 @@ makeFieldsNoPrefix ''CodePointPosition
 makeFieldsNoPrefix ''CodePointRange
 
 {- Note [Converting between code points and code units]
-This is inherently a somewhat expensive operation, but we take some care to minimize the cost.
-In particular, we use the good asymptotics of 'Rope' to our advantage:
-- We extract the single line that we are interested in in time logarithmic in the number of lines.
-- We then split the line at the given position, and check how long the prefix is, which takes
-linear time in the length of the (single) line.
+The 'Rope' knows the length of every subtree in code points and in code units, as well as its
+lines. A location in one unit is therefore found, and told in the other, in time logarithmic
+in the length of the document, however long the line is, and without building anything:
+- We look up where the line starts and where the next one does, in both units.
+- We check the column against the length of the line, its line terminator included.
+- We look up the location of the column, and subtract the start of the line in the other unit.
 
-So the overall process is logarithmic in the number of lines, and linear in the length of the specific
-line. Which is okay-ish, so long as we don't have very long lines.
-
-We are not able to use the `Rope.splitAtPosition`
-Because when column index out of range or when the column indexing at the newline char.
-The prefix result would wrap over the line and having the same result (nextLineNum, 0).
-We would not be able to distinguish them. When the first case should return `Nothing`,
-second case should return a `Just (CurrentLineNum, columnNumberConverted)`.
+We are not able to use `Rope.metricsAtPosition` for this, because it clamps a column that is
+out of range to the end of the line, where we should return `Nothing`.
 -}
 
-{- | Extracts a specific line from a 'Rope.Rope'.
- Logarithmic in the number of lines.
+{- | Where a line of a 'Rope.Rope' starts and where the one after it does (or the 'Rope.Rope'
+ ends), in every unit. Logarithmic time.
 -}
-extractLine :: Rope.Rope -> Word -> Maybe Rope.Rope
-extractLine rope l = do
+lineBounds :: Rope.Rope -> J.UInt -> Maybe (Rope.Metrics, Rope.Metrics)
+lineBounds rope (fromIntegral -> l) = do
   -- Check for the line being out of bounds
-  let lastLine = Utf16.posLine $ Rope.utf16LengthAsPosition rope
-  guard $ l <= lastLine
-  let (_, suffix) = Rope.splitAtLine l rope
-      (prefix, _) = Rope.splitAtLine 1 suffix
-  pure prefix
+  guard $ l < Rope.lineCount rope
+  pure (Rope.metricsAt Lines l rope, Rope.metricsAt Lines (l + 1) rope)
 
 {- | Given a virtual file, translate a 'CodePointPosition' in that file into a 'J.Position' in that file.
 
  Will return 'Nothing' if the requested position is out of bounds of the document.
 
- Logarithmic in the number of lines in the document, and linear in the length of the line containing
- the position.
+ Logarithmic in the length of the document.
 -}
 codePointPositionToPosition :: VirtualFile -> CodePointPosition -> Maybe J.Position
 codePointPositionToPosition vFile (CodePointPosition l c) = do
   -- See Note [Converting between code points and code units]
   let text = _file_text vFile
-  lineRope <- extractLine text $ fromIntegral l
-  guard $ c <= fromIntegral (Rope.charLength lineRope)
-  return $ J.Position l (fromIntegral $ Rope.utf16Length $ fst $ Rope.charSplitAt (fromIntegral c) lineRope)
+  (lineStart, lineEnd) <- lineBounds text l
+  let target = Rope.chars lineStart + fromIntegral c
+  guard $ target <= Rope.chars lineEnd
+  let loc = Rope.metricsAt Chars target text
+  return $ J.Position l (fromIntegral $ Rope.utf16Units loc - Rope.utf16Units lineStart)
 
 {- | Given a virtual file, translate a 'CodePointRange' in that file into a 'J.Range' in that file.
 
  Will return 'Nothing' if any of the positions are out of bounds of the document.
 
- Logarithmic in the number of lines in the document, and linear in the length of the lines containing
- the positions.
+ Logarithmic in the length of the document.
 -}
 codePointRangeToRange :: VirtualFile -> CodePointRange -> Maybe J.Range
 codePointRangeToRange vFile (CodePointRange b e) =
@@ -494,31 +496,30 @@ codePointRangeToRange vFile (CodePointRange b e) =
 
  Will return 'Nothing' if the requested position lies inside a code point, or if it is out of bounds of the document.
 
- Logarithmic in the number of lines in the document, and linear in the length of the line containing
- the position.
+ Logarithmic in the length of the document.
 -}
 positionToCodePointPosition :: VirtualFile -> J.Position -> Maybe CodePointPosition
 positionToCodePointPosition vFile (J.Position l c) = do
   -- See Note [Converting between code points and code units]
   let text = _file_text vFile
-  lineRope <- extractLine text $ fromIntegral l
-  guard $ c <= fromIntegral (Rope.utf16Length lineRope)
-  CodePointPosition l . fromIntegral . Rope.charLength . fst <$> Rope.utf16SplitAt (fromIntegral c) lineRope
+  (lineStart, lineEnd) <- lineBounds text l
+  let target = Rope.utf16Units lineStart + fromIntegral c
+  guard $ target <= Rope.utf16Units lineEnd
+  let loc = Rope.metricsAt Utf16 target text
+  -- An offset inside a code point is rounded down to its start
+  guard $ Rope.utf16Units loc == target
+  return $ CodePointPosition l (fromIntegral $ Rope.chars loc - Rope.chars lineStart)
 
 {- | Given a virtual file, translate a 'J.Range' in that file into a 'CodePointRange' in that file.
 
  Will return 'Nothing' if any of the positions are out of bounds of the document.
 
- Logarithmic in the number of lines in the document, and linear in the length of the lines containing
- the positions.
+ Logarithmic in the length of the document.
 -}
 rangeToCodePointRange :: VirtualFile -> J.Range -> Maybe CodePointRange
 rangeToCodePointRange vFile (J.Range b e) =
   CodePointRange <$> positionToCodePointPosition vFile b <*> positionToCodePointPosition vFile e
 
 rangeLinesFromVfs :: VirtualFile -> J.Range -> T.Text
-rangeLinesFromVfs (VirtualFile _ _ ropetext _) (J.Range (J.Position lf _cf) (J.Position lt _ct)) = r
- where
-  (_, s1) = Rope.splitAtLine (fromIntegral lf) ropetext
-  (s2, _) = Rope.splitAtLine (fromIntegral (lt - lf)) s1
-  r = Rope.toText s2
+rangeLinesFromVfs (VirtualFile _ _ ropetext _) (J.Range (J.Position lf _cf) (J.Position lt _ct)) =
+  Rope.sliceText Lines (fromIntegral lf) (fromIntegral lt) ropetext

@@ -5,6 +5,19 @@ packages:
          ./lsp-types/
          ./lsp-test/
 
+-- Not on Hackage yet
+source-repository-package
+  type: git
+  location: https://github.com/goolord/nano-rope
+  tag: d6cec01b6b21886faf5a77ec274907eae28c93f1
+
+-- The linker of GHCi, which on Windows runs Template Haskell as well, does not
+-- know the __cpu_indicator_init that the SIMD scans of nano-rope ask the CPU
+-- with. Until that is fixed there, Windows gets the scans in plain Haskell.
+if os(windows)
+  package nano-rope
+    flags: -simd
+
 tests: True
 test-show-details: direct
 

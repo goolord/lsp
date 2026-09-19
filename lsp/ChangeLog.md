@@ -1,5 +1,13 @@
 # Revision history for lsp
 
+## Unreleased
+
+- The VFS is built on `nano-rope` instead of `text-rope`: `VirtualFile` holds a `Data.Text.NanoRope.Rope`,
+  and `changeChars` and `SplitInsideCodePoint` take a `Data.Text.NanoRope.Position`.
+  Positions are converted between code points and code units in logarithmic time, a column beyond
+  the end of its line is the end of that line as the specification asks, and `persistFileVFS` writes
+  the document without making a `Text` of it.
+
 ## 2.8.0.0 -- 2026-02-14
 
 - Fix link to swarm LSP server

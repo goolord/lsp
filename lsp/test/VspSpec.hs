@@ -5,7 +5,8 @@ module VspSpec where
 
 import Data.String
 import Data.Text qualified as T
-import Data.Text.Utf16.Rope.Mixed qualified as Rope
+import Data.Text.NanoRope (Unit (..))
+import Data.Text.NanoRope qualified as Rope
 import Language.LSP.Protocol.Types qualified as J
 import Language.LSP.VFS
 
@@ -220,7 +221,7 @@ vspSpec = do
             , "baz = do"
             , "  putStrLn \"hello world\""
             ]
-        (left, right) = Rope.splitAtLine 4 (fromString orig)
+        (left, right) = Rope.splitAt Lines 4 (fromString orig)
 
       Rope.lines left
         `shouldBe` [ "module Foo where"
