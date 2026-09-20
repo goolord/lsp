@@ -394,29 +394,34 @@ applyChange _ _ (J.TextDocumentContentChangeEvent (J.InR e)) =
  a code point then this does nothing (returns the original 'Rope') and logs.
 -}
 changeChars :: (Monad m) => LogAction m (WithSeverity VfsLog) -> Rope -> Rope.Position -> Rope.Position -> Text -> m Rope
-changeChars logger str start finish new = do
-  case utf16PositionToBytes finish str of
-    Nothing -> logger <& SplitInsideCodePoint finish str `WithSeverity` Warning >> pure str
-    Just j -> case utf16PositionToBytes start str of
+changeChars logger str start finish new
+  -- An insertion, as every keystroke is: one position to look up rather than two.
+  | start == finish = case utf16PositionToBytes start str of
       Nothing -> logger <& SplitInsideCodePoint start str `WithSeverity` Warning >> pure str
-      -- A start beyond the finish is the finish, as when splitting what is before the finish.
-      Just i -> pure $ Rope.replace Bytes (min i j) j new str
+      Just i -> pure $ Rope.replace Bytes i i new str
+  | otherwise = case utf16PositionToBytes finish str of
+      Nothing -> logger <& SplitInsideCodePoint finish str `WithSeverity` Warning >> pure str
+      Just j -> case utf16PositionToBytes start str of
+        Nothing -> logger <& SplitInsideCodePoint start str `WithSeverity` Warning >> pure str
+        -- A start beyond the finish is the finish, as when splitting what is before the finish.
+        Just i -> pure $ Rope.replace Bytes (min i j) j new str
 
 {- | The byte offset of a position in UTF-16 code units, or 'Nothing' if it lies
  within a code point. A column beyond the end of its line is the end of that
  line and a line beyond the last one is the end of the 'Rope', as the
- specification asks for. Logarithmic time.
+ specification asks for. Logarithmic time: one descent of the 'Rope' finds the
+ position and the start of its line, which the column reached is counted from.
 -}
 utf16PositionToBytes :: Rope.Position -> Rope -> Maybe Int
 utf16PositionToBytes pos@(Rope.Position l c) str
-  | reached loc == c = Just (Rope.bytes loc)
+  | reached line loc == c = Just (Rope.bytes loc)
   -- Short of the column: either it was clamped to the end of the line, or it was
   -- rounded down to the start of a surrogate pair, the end of which is then one further.
-  | reached (Rope.metricsAtPosition Utf16 (Rope.Position l (c + 1)) str) == c + 1 = Nothing
+  | uncurry reached (Rope.metricsAtLineAndPosition Utf16 (Rope.Position l (c + 1)) str) == c + 1 = Nothing
   | otherwise = Just (Rope.bytes loc)
  where
-  loc = Rope.metricsAtPosition Utf16 pos str
-  reached m = Rope.utf16Units m - Rope.utf16Units (Rope.metricsAt Lines l str)
+  (line, loc) = Rope.metricsAtLineAndPosition Utf16 pos str
+  reached from m = Rope.utf16Units m - Rope.utf16Units from
 
 -- ---------------------------------------------------------------------
 
@@ -448,13 +453,19 @@ makeFieldsNoPrefix ''CodePointRange
 {- Note [Converting between code points and code units]
 The 'Rope' knows the length of every subtree in code points and in code units, as well as its
 lines. A location in one unit is therefore found, and told in the other, in time logarithmic
-in the length of the document, however long the line is, and without building anything:
+in the length of the document, however long the line is, and without building anything.
+
+A column within the content of its line, as nearly all are, takes one descent of the 'Rope':
+`Rope.metricsAtLineAndPosition` finds where the line starts and where the column is, in both
+units, and their difference is the column in the other unit. It clamps a column that is out
+of range to the end of the line and rounds one inside a code point down, which shows in the
+column it reached falling short of the one asked for.
+
+Such a column may still be a location: one in the line terminator, or just after it. So for
+those we go the long way, which tells them from the ones where we should return `Nothing`:
 - We look up where the line starts and where the next one does, in both units.
 - We check the column against the length of the line, its line terminator included.
 - We look up the location of the column, and subtract the start of the line in the other unit.
-
-We are not able to use `Rope.metricsAtPosition` for this, because it clamps a column that is
-out of range to the end of the line, where we should return `Nothing`.
 -}
 
 {- | Where a line of a 'Rope.Rope' starts and where the one after it does (or the 'Rope.Rope'
@@ -473,8 +484,13 @@ lineBounds rope (fromIntegral -> l) = do
  Logarithmic in the length of the document.
 -}
 codePointPositionToPosition :: VirtualFile -> CodePointPosition -> Maybe J.Position
-codePointPositionToPosition vFile (CodePointPosition l c) = do
+codePointPositionToPosition vFile (CodePointPosition l c)
   -- See Note [Converting between code points and code units]
+  | (lineStart, loc) <- Rope.metricsAtLineAndPosition Chars (Rope.Position (fromIntegral l) (fromIntegral c)) (_file_text vFile)
+  , Rope.newlines lineStart == fromIntegral l
+  , Rope.chars loc - Rope.chars lineStart == fromIntegral c =
+      Just $ J.Position l (fromIntegral $ Rope.utf16Units loc - Rope.utf16Units lineStart)
+codePointPositionToPosition vFile (CodePointPosition l c) = do
   let text = _file_text vFile
   (lineStart, lineEnd) <- lineBounds text l
   let target = Rope.chars lineStart + fromIntegral c
@@ -499,8 +515,13 @@ codePointRangeToRange vFile (CodePointRange b e) =
  Logarithmic in the length of the document.
 -}
 positionToCodePointPosition :: VirtualFile -> J.Position -> Maybe CodePointPosition
-positionToCodePointPosition vFile (J.Position l c) = do
+positionToCodePointPosition vFile (J.Position l c)
   -- See Note [Converting between code points and code units]
+  | (lineStart, loc) <- Rope.metricsAtLineAndPosition Utf16 (Rope.Position (fromIntegral l) (fromIntegral c)) (_file_text vFile)
+  , Rope.newlines lineStart == fromIntegral l
+  , Rope.utf16Units loc - Rope.utf16Units lineStart == fromIntegral c =
+      Just $ CodePointPosition l (fromIntegral $ Rope.chars loc - Rope.chars lineStart)
+positionToCodePointPosition vFile (J.Position l c) = do
   let text = _file_text vFile
   (lineStart, lineEnd) <- lineBounds text l
   let target = Rope.utf16Units lineStart + fromIntegral c
