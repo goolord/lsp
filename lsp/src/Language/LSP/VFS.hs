@@ -414,14 +414,14 @@ changeChars logger str start finish new
 -}
 utf16PositionToBytes :: Rope.Position -> Rope -> Maybe Int
 utf16PositionToBytes pos@(Rope.Position l c) str
-  | reached line loc == c = Just (Rope.bytes loc)
+  | reached lineStart loc == c = Just (Rope.bytes loc)
   -- Short of the column: either it was clamped to the end of the line, or it was
   -- rounded down to the start of a surrogate pair, the end of which is then one further.
   | uncurry reached (Rope.metricsAtLineAndPosition Utf16 (Rope.Position l (c + 1)) str) == c + 1 = Nothing
   | otherwise = Just (Rope.bytes loc)
  where
-  (line, loc) = Rope.metricsAtLineAndPosition Utf16 pos str
-  reached from m = Rope.utf16Units m - Rope.utf16Units from
+  (lineStart, loc) = Rope.metricsAtLineAndPosition Utf16 pos str
+  reached base m = Rope.utf16Units m - Rope.utf16Units base
 
 -- ---------------------------------------------------------------------
 

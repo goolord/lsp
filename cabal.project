@@ -9,15 +9,7 @@ packages:
 source-repository-package
   type: git
   location: https://github.com/goolord/nano-rope
-  tag: 6a437b10a37e70123a6b3e65263ff251ef1d4333
-
--- The linker of GHCi, which on Windows runs Template Haskell as well, did not
--- know the __cpu_indicator_init that the SIMD scans of nano-rope asked the CPU
--- with. They ask CPUID themselves as of 6af9590, which nobody has tried on
--- Windows yet: until then, Windows gets the scans in plain Haskell.
-if os(windows)
-  package nano-rope
-    flags: -simd
+  tag: 92b19879e69dd5686280c24638772c2960e11d1b
 
 tests: True
 test-show-details: direct
